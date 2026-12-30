@@ -5,7 +5,7 @@ import cv2
 import requests
 from PIL import Image
 from io import BytesIO
-
+from keras.applications.efficientnet import preprocess_input
 # Prevent model reload on every interaction
 @st.cache_resource
 def load_my_model():
@@ -13,40 +13,59 @@ def load_my_model():
 
 model = load_my_model()
 
-@st.cache_resource
-def find_last_conv_layer(model):
-    for layer in reversed(model.layers):
-        if isinstance(layer, tf.keras.layers.Conv2D):
-            return layer.name
-    raise ValueError("No Conv2D layer found.")
-
 # ---------------- GRADCAM ---------------- #
 
-def get_gradcam_heatmap(model, img_tensor):
-    # Pulling layer directly from full graph
-    base_model = model.get_layer("efficientnetb0")
-    last_conv_layer = base_model.get_layer(find_last_conv_layer(base_model))
+BACKBONE = "efficientnetb0"
+THRESHOLD = 0.3738047480583191  # Validation-only F1-optimal threshold
 
-    grad_model = tf.keras.Model(
-        inputs=base_model.input,
-        outputs=[last_conv_layer.output, base_model.output]
-    )
+base_model = model.get_layer(BACKBONE)
+base_index = model.layers.index(base_model)
+head_layers = model.layers[base_index + 1:]
 
+# Rebuild the small classifier head with the SAME trained layers.
+# Output: (7, 7, 1280) -> GlobalAveragePooling2D -> BatchNorm
+#         -> Dense(256) -> Dropout -> Dense(1, sigmoid)
+head_input = tf.keras.Input(shape=tuple(base_model.output.shape[1:]))
+x = head_input
+for layer in head_layers:
+    x = layer(x)
+
+gradcam_head = tf.keras.Model(head_input, x)
+
+def get_gradcam_heatmap(img_tensor):
+    """Grad-CAM from the final sigmoid output.
+
+    img_tensor: (1, 224, 224, 3), raw pixel values in [0, 255].
+    Returns a (7, 7) heatmap.
+    """
     img_tensor = tf.cast(img_tensor, tf.float32)
-    inputs = tf.keras.applications.efficientnet.preprocess_input(img_tensor)
+    inputs = preprocess_input(img_tensor)
 
     with tf.GradientTape() as tape:
-        conv_outputs, predictions = grad_model(inputs, training=False)
-        loss = predictions[:, 0]
+        # Final feature map of the last convolutional block: (1, 7, 7, 1280)
+        conv_outputs = base_model(inputs, training=False)
+        tape.watch(conv_outputs)
+
+        # Same trained head, so this is the actual final probability: (1, 1)
+        predictions = gradcam_head(conv_outputs, training=False)
+        loss = predictions[0, 0]          # scalar
 
     grads = tape.gradient(loss, conv_outputs)
-    pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
-    conv_outputs = conv_outputs[0]
+    if grads is None:
+        raise RuntimeError("No gradients for the final output")
 
+    # Channel importance: average gradients over height and width
+    pooled_grads = tf.cast(tf.reduce_mean(grads, axis=(0, 1, 2)), tf.float32)
+    conv_outputs = tf.cast(conv_outputs[0], tf.float32)
+
+    # Weighted combination of feature maps, ReLU, normalize
     heatmap = tf.reduce_sum(conv_outputs * pooled_grads, axis=-1)
-    heatmap = tf.maximum(heatmap, 0) / (tf.reduce_max(heatmap) + 1e-8)
+    heatmap = tf.maximum(heatmap, 0.0)
+    heatmap = heatmap / tf.maximum(tf.reduce_max(heatmap), 1e-8)
 
-    return heatmap.numpy()
+    heatmap = heatmap.numpy()
+    assert heatmap.shape == (7, 7), heatmap.shape
+    return heatmap
 
 # ---------------- Overlay ---------------- #
 
@@ -103,26 +122,26 @@ if image is not None:
         processed_input = tf.keras.applications.efficientnet.preprocess_input(img_tensor)
         pred = model.predict(processed_input, verbose=0)[0][0]
         
-        heatmap = get_gradcam_heatmap(model, img_tensor)
+        heatmap = get_gradcam_heatmap(img_tensor)
         overlay = overlay_heatmap(image, heatmap)
 
         # -------- Results -------- #
         st.divider()
         st.subheader("AI Analysis Result")
 
-        label = "Cancer" if pred > 0.61 else "Normal"
+        label = "Cancer" if pred >= THRESHOLD else "Normal"
 
         if label == "Cancer":
             st.error(f"Prediction: {label}")
         else:
             st.success(f"Prediction: {label}")
 
-        confidence = float(pred) if pred > 0.61 else 1 - float(pred)
+        confidence = float(pred) if pred >= THRESHOLD else 1 - float(pred)
         st.progress(confidence)
         st.caption(f"Raw Model Output Score: **{pred:.3f}**")
 
         col1, col2 = st.columns(2)
         with col1:
-            st.image(image, caption="Original Image", use_container_width=True)
+            st.image(image, caption="Original Image", width="stretch")
         with col2:
-            st.image(overlay, caption="Grad-CAM (Heatmap)", use_container_width=True)
+            st.image(overlay, caption="Grad-CAM (Heatmap)", width="stretch")
